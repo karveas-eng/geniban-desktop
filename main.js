@@ -5,6 +5,7 @@ const path = require('path');
 const HOME = 'https://geniban.com';
 const START = HOME + '/app';
 const isOurs = (u) => { try { const h = new URL(u).hostname; return h === 'geniban.com' || h.endsWith('.geniban.com'); } catch { return false; } };
+const isExternalAuth = (u) => { try { return new URL(u).pathname.startsWith('/api/auth/google'); } catch { return false; } };
 
 let win;
 if (!app.requestSingleInstanceLock()) { app.quit(); }
@@ -20,13 +21,20 @@ function createWindow() {
   });
   win.loadURL(START);
 
-  // Чужие ссылки (оплата, статьи, GitHub и т.п.) — в обычном браузере
+  // Чужие ссылки (оплата, статьи, GitHub и т.п.) и вход через Google — в браузере по умолчанию
   win.webContents.setWindowOpenHandler(({ url }) => {
-    if (isOurs(url)) return { action: 'allow' };
+    if (isOurs(url) && !isExternalAuth(url)) return { action: 'allow' };
     shell.openExternal(url); return { action: 'deny' };
   });
   win.webContents.on('will-navigate', (e, url) => {
-    if (!isOurs(url) && !url.startsWith('file:')) { e.preventDefault(); shell.openExternal(url); }
+    if ((!isOurs(url) && !url.startsWith('file:')) || isExternalAuth(url)) {
+      e.preventDefault(); shell.openExternal(url);
+    }
+  });
+  win.webContents.on('will-redirect', (e, url) => {
+    if (!isOurs(url) && !url.startsWith('file:')) {
+      e.preventDefault(); shell.openExternal(url);
+    }
   });
   // Нет интернета — понятная страница с кнопкой «Повторить»
   win.webContents.on('did-fail-load', (_e, code, _d, url, isMain) => {
