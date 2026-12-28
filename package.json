@@ -1,7 +1,7 @@
 {
   "name": "geniban-desktop",
   "productName": "Geniban",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Geniban — канбан-доска с ИИ-помощниками",
   "main": "main.js",
   "author": "Geniban",
@@ -19,25 +19,86 @@
     "appId": "com.geniban.desktop",
     "productName": "Geniban",
     "artifactName": "Geniban-${os}-${arch}.${ext}",
-    "directories": { "buildResources": "build", "output": "out" },
-    "files": ["main.js", "offline.html", "build/icon.png"],
-    "win": { "target": [{ "target": "nsis", "arch": ["x64"] }], "icon": "build/icon.png" },
-    "nsis": { "oneClick": true, "perMachine": false, "artifactName": "Geniban-Setup-Windows.${ext}", "shortcutName": "Geniban" },
+    "directories": {
+      "buildResources": "build",
+      "output": "out"
+    },
+    "files": [
+      "main.js",
+      "updater.js",
+      "offline.html",
+      "build/icon.png"
+    ],
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "karveas-eng",
+        "repo": "geniban-desktop"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.png"
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "artifactName": "Geniban-Setup-Windows.${ext}",
+      "shortcutName": "Geniban"
+    },
     "mac": {
-      "target": [{ "target": "dmg", "arch": ["universal"] }],
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "universal"
+          ]
+        }
+      ],
       "category": "public.app-category.productivity",
       "icon": "build/icon.png",
       "identity": "-",
-      "extendInfo": { "NSMicrophoneUsageDescription": "Микрофон нужен для голосового ввода задач." }
+      "extendInfo": {
+        "NSMicrophoneUsageDescription": "Микрофон нужен для голосового ввода задач."
+      }
     },
-    "dmg": { "artifactName": "Geniban-Mac.${ext}" },
+    "dmg": {
+      "artifactName": "Geniban-Mac.${ext}"
+    },
     "linux": {
-      "target": [{ "target": "AppImage", "arch": ["x64"] }, { "target": "deb", "arch": ["x64"] }],
+      "target": [
+        {
+          "target": "AppImage",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "deb",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
       "category": "Office",
       "icon": "build/icon.png",
       "maintainer": "Geniban <support@geniban.com>"
     },
-    "appImage": { "artifactName": "Geniban-Linux.${ext}" },
-    "deb": { "artifactName": "Geniban-Linux.${ext}" }
+    "appImage": {
+      "artifactName": "Geniban-Linux.${ext}"
+    },
+    "deb": {
+      "artifactName": "Geniban-Linux.${ext}"
+    }
+  },
+  "dependencies": {
+    "electron-updater": "^6.8.11"
   }
 }

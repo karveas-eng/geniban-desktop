@@ -2,6 +2,7 @@
 const { app, BrowserWindow, shell, Menu, session, net } = require('electron');
 const crypto = require('crypto');
 const path = require('path');
+const { createUpdater } = require('./updater');
 
 const HOME = 'https://geniban.com';
 const START = HOME + '/app';
@@ -10,6 +11,7 @@ const isGoogleAuthStart = (u) => { try { return isOurs(u) && new URL(u).pathname
 
 let win;
 let authPollTimer = null;
+const updater = createUpdater({ getWindow: () => win });
 
 function stopDesktopAuthPoll() {
   if (authPollTimer) { clearInterval(authPollTimer); authPollTimer = null; }
@@ -111,18 +113,52 @@ function createWindow() {
   });
 }
 
-const menu = [
-  ...(process.platform === 'darwin' ? [{ role: 'appMenu' }] : []),
-  { label: 'Файл', submenu: [process.platform === 'darwin' ? { role: 'close' } : { role: 'quit', label: 'Выход' }] },
-  { role: 'editMenu', label: 'Правка' },
-  { label: 'Вид', submenu: [
-    { label: 'Доска', accelerator: 'CmdOrCtrl+Shift+H', click: () => win && win.loadURL(START) },
-    { role: 'reload', label: 'Обновить' }, { role: 'forceReload', label: 'Обновить полностью' },
-    { type: 'separator' }, { role: 'resetZoom', label: 'Обычный масштаб' }, { role: 'zoomIn', label: 'Крупнее' }, { role: 'zoomOut', label: 'Мельче' },
-    { type: 'separator' }, { role: 'togglefullscreen', label: 'Во весь экран' } ] },
-  { role: 'windowMenu', label: 'Окно' },
-  { label: 'Справка', submenu: [{ label: 'Сайт geniban.com', click: () => shell.openExternal(HOME + '/?home') }] },
-];
+function buildMenu() {
+  const checkUpdateItem = {
+    label: 'Проверить обновления…',
+    click: () => updater.checkForUpdates({ manual: true }),
+  };
+  const autoCheckItem = {
+    label: 'Автоматически проверять обновления',
+    type: 'checkbox',
+    checked: updater.getAutoCheck(),
+    click: (item) => updater.setAutoCheck(item.checked),
+  };
+
+  const template = [
+    ...(process.platform === 'darwin' ? [{
+      label: app.name,
+      submenu: [
+        { role: 'about', label: 'О программе Geniban' },
+        checkUpdateItem,
+        { type: 'separator' },
+        { role: 'services' },
+        { type: 'separator' },
+        { role: 'hide', label: 'Скрыть Geniban' },
+        { role: 'hideOthers', label: 'Скрыть остальные' },
+        { role: 'unhide', label: 'Показать все' },
+        { type: 'separator' },
+        { role: 'quit', label: 'Завершить Geniban' },
+      ],
+    }] : []),
+    { label: 'Файл', submenu: [process.platform === 'darwin' ? { role: 'close', label: 'Закрыть окно' } : { role: 'quit', label: 'Выход' }] },
+    { role: 'editMenu', label: 'Правка' },
+    { label: 'Вид', submenu: [
+      { label: 'Доска', accelerator: 'CmdOrCtrl+Shift+H', click: () => win && win.loadURL(START) },
+      { role: 'reload', label: 'Обновить' }, { role: 'forceReload', label: 'Обновить полностью' },
+      { type: 'separator' }, { role: 'resetZoom', label: 'Обычный масштаб' }, { role: 'zoomIn', label: 'Крупнее' }, { role: 'zoomOut', label: 'Мельче' },
+      { type: 'separator' }, { role: 'togglefullscreen', label: 'Во весь экран' } ] },
+    { role: 'windowMenu', label: 'Окно' },
+    { label: 'Справка', submenu: [
+      checkUpdateItem,
+      autoCheckItem,
+      { type: 'separator' },
+      { label: 'Сайт geniban.com', click: () => shell.openExternal(HOME + '/?home') },
+      { label: `Версия ${app.getVersion()}`, enabled: false },
+    ] },
+  ];
+  return Menu.buildFromTemplate(template);
+}
 
 app.whenReady().then(() => {
   // Микрофон (голосовой ввод) и уведомления — только для geniban.com
@@ -130,8 +166,10 @@ app.whenReady().then(() => {
     const ok = ['media', 'notifications', 'clipboard-sanitized-write', 'fullscreen'].includes(perm);
     cb(ok && isOurs(details.requestingUrl || wc.getURL()));
   });
-  Menu.setApplicationMenu(Menu.buildFromTemplate(menu));
+  Menu.setApplicationMenu(buildMenu());
   createWindow();
+  updater.startAutoCheck();
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
 });
+app.on('before-quit', () => { updater.stopAutoCheck(); });
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });

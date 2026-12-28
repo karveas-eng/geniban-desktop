@@ -24,6 +24,9 @@ jobs:
         with:
           files: |
             out/Geniban-Setup-Windows.exe
+            out/Geniban-Setup-Windows.exe.blockmap
+            out/latest.yml
             out/Geniban-Mac.dmg
             out/Geniban-Linux.AppImage
+            out/latest-linux.yml
             out/Geniban-Linux.deb
