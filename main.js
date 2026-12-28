@@ -1,6 +1,7 @@
 // Geniban — настольное приложение: окно с доской https://geniban.com/app
-const { app, BrowserWindow, shell, Menu, session, net } = require('electron');
+const { app, BrowserWindow, shell, Menu, session } = require('electron');
 const crypto = require('crypto');
+const http = require('http');
 const path = require('path');
 const { createUpdater } = require('./updater');
 
@@ -10,11 +11,15 @@ const isOurs = (u) => { try { const h = new URL(u).hostname; return h === 'genib
 const isGoogleAuthStart = (u) => { try { return isOurs(u) && new URL(u).pathname === '/api/auth/google'; } catch { return false; } };
 
 let win;
-let authPollTimer = null;
 const updater = createUpdater({ getWindow: () => win });
+let authServer = null;
+let authTimer = null;
 
-function stopDesktopAuthPoll() {
-  if (authPollTimer) { clearInterval(authPollTimer); authPollTimer = null; }
+// Вход через Google по RFC 8252: приложение слушает 127.0.0.1, и сайт возвращает браузер сюда
+// с одноразовым кодом. Код попадает только на этот компьютер — чужая ссылка на вход бесполезна.
+function stopDesktopAuth() {
+  if (authTimer) { clearTimeout(authTimer); authTimer = null; }
+  if (authServer) { try { authServer.close(); } catch {} authServer = null; }
 }
 
 function focusAppWindow() {
@@ -32,44 +37,41 @@ function focusAppWindow() {
 }
 
 function startDesktopGoogleAuth(rawUrl) {
-  stopDesktopAuthPoll();
+  stopDesktopAuth();
   let target;
   try { target = new URL(rawUrl, HOME); } catch { target = new URL('/api/auth/google', HOME); }
-  const ticket = crypto.randomBytes(32).toString('hex');
-  target.searchParams.set('desktop_ticket', ticket);
-  shell.openExternal(target.toString());
-
+  if (!isOurs(target.toString())) target = new URL('/api/auth/google', HOME);
+  target.searchParams.delete('desktop_ticket');
   const origin = target.origin;
-  const pollUrl = `${origin}/api/auth/desktop-poll?ticket=${ticket}`;
-  const deadline = Date.now() + 5 * 60 * 1000;
-  let inFlight = false;
+  const nonce = crypto.randomBytes(32).toString('hex');
 
-  authPollTimer = setInterval(async () => {
-    if (!win || win.isDestroyed() || Date.now() > deadline) { stopDesktopAuthPoll(); return; }
-    if (inFlight) return;
-    inFlight = true;
-    try {
-      const res = await net.fetch(pollUrl, { cache: 'no-store' });
-      if (!res.ok) return;
-      const data = await res.json().catch(() => null);
-      if (!data) return;
-      if (data.status === 'ready' && data.code) {
-        stopDesktopAuthPoll();
-        focusAppWindow();
-        win.loadURL(`${origin}/api/auth/desktop-exchange?code=${encodeURIComponent(data.code)}`);
-      } else if (data.status === 'error') {
-        stopDesktopAuthPoll();
-        focusAppWindow();
-        win.loadURL(`${origin}/auth?mode=login&err=${encodeURIComponent(data.error || 'google_failed')}`);
-      } else if (data.status === 'expired') {
-        stopDesktopAuthPoll();
-      }
-    } catch {
-      // временная сетевая ошибка — попробуем на следующем тике
-    } finally {
-      inFlight = false;
-    }
-  }, 1000);
+  const server = http.createServer((req, res) => {
+    let u;
+    try { u = new URL(req.url, 'http://127.0.0.1'); } catch { res.writeHead(400); return res.end(); }
+    if (req.method !== 'GET' || u.pathname !== '/geniban-auth') { res.writeHead(404); return res.end(); }
+    const got = String(u.searchParams.get('nonce') || '');
+    const ok = got.length === nonce.length && crypto.timingSafeEqual(Buffer.from(got), Buffer.from(nonce));
+    if (!ok) { res.writeHead(403); return res.end(); }
+    const code = String(u.searchParams.get('code') || '');
+    const error = String(u.searchParams.get('error') || '');
+    const status = /^[0-9a-f]{64}$/.test(code) ? 'ok' : (error === 'google_cancelled' ? 'cancelled' : 'error');
+    res.writeHead(302, { Location: `${origin}/api/auth/desktop-done?status=${status}`, 'Cache-Control': 'no-store' });
+    res.end();
+    stopDesktopAuth();
+    if (!win || win.isDestroyed()) return;
+    focusAppWindow();
+    if (status === 'ok') win.loadURL(`${origin}/api/auth/desktop-exchange?code=${code}`);
+    else win.loadURL(`${origin}/auth?mode=login&err=${encodeURIComponent(/^[a-z_]{1,40}$/.test(error) ? error : 'google_failed')}`);
+  });
+  server.on('error', () => { stopDesktopAuth(); });
+  server.listen(0, '127.0.0.1', () => {
+    if (authServer !== server) return;
+    target.searchParams.set('desktop_port', String(server.address().port));
+    target.searchParams.set('desktop_nonce', nonce);
+    shell.openExternal(target.toString());
+  });
+  authServer = server;
+  authTimer = setTimeout(stopDesktopAuth, 10 * 60 * 1000);
 }
 
 if (!app.requestSingleInstanceLock()) { app.quit(); }
@@ -84,7 +86,7 @@ function createWindow() {
     webPreferences: { contextIsolation: true, sandbox: true, spellcheck: true },
   });
   win.loadURL(START);
-  win.on('closed', () => { stopDesktopAuthPoll(); win = null; });
+  win.on('closed', () => { stopDesktopAuth(); win = null; });
 
   // Чужие ссылки (оплата, статьи, GitHub и т.п.) — в браузере; вход через Google — с возвратом в приложение
   win.webContents.setWindowOpenHandler(({ url }) => {
@@ -105,7 +107,7 @@ function createWindow() {
     }
   });
   win.webContents.on('did-navigate', (_e, url) => {
-    try { if (isOurs(url) && new URL(url).pathname.startsWith('/app')) stopDesktopAuthPoll(); } catch {}
+    try { if (isOurs(url) && new URL(url).pathname.startsWith('/app')) stopDesktopAuth(); } catch {}
   });
   // Нет интернета — понятная страница с кнопкой «Повторить»
   win.webContents.on('did-fail-load', (_e, code, _d, url, isMain) => {
