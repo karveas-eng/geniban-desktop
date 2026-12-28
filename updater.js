@@ -100,6 +100,7 @@ function createUpdater({ getWindow }) {
   let checking = false;
   let downloading = false;
   let manualCheck = false;
+  let installing = false;
   let initialTimer = null;
   let intervalTimer = null;
   let nativeUpdater = null;
@@ -130,7 +131,7 @@ function createUpdater({ getWindow }) {
       checking = false;
       manualCheck = false;
       const version = String(info?.version || '').replace(/^v/i, '');
-      if (!isManual && state.skippedVersion && state.skippedVersion === version) return;
+      if (!isManual && (!state.autoCheck || state.skippedVersion === version)) return;
 
       const buttons = isManual
         ? ['Скачать и установить', 'Позже']
@@ -203,21 +204,24 @@ function createUpdater({ getWindow }) {
         cancelId: 1,
       });
       if (response === 0) {
+        installing = true;
         autoUpdater.quitAndInstall(false, true);
       }
     });
 
     autoUpdater.on('error', async () => {
       const isManual = manualCheck;
+      const installFailed = installing;
+      installing = false;
       checking = false;
       downloading = false;
       manualCheck = false;
       setProgress(-1);
-      if (!isManual) return;
+      if (!isManual && !installFailed) return;
       const { response } = await showDialog({
         type: 'error',
-        title: 'Не удалось проверить обновления',
-        message: 'Ошибка при проверке обновлений.',
+        title: installFailed ? 'Ошибка установки' : 'Не удалось проверить обновления',
+        message: installFailed ? 'Не удалось установить обновление Geniban.' : 'Ошибка при проверке обновлений.',
         detail: 'Проверьте подключение к интернету или скачайте последнюю версию на сайте.',
         buttons: ['Открыть страницу загрузки', 'Закрыть'],
         defaultId: 0,
@@ -230,7 +234,7 @@ function createUpdater({ getWindow }) {
     return nativeUpdater;
   }
 
-  async function checkViaGitHub({ manual }) {
+  async function checkViaGitHub() {
     try {
       const res = await net.fetch(RELEASES_API, {
         headers: {
@@ -241,6 +245,8 @@ function createUpdater({ getWindow }) {
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const release = await res.json();
+      const manual = manualCheck;
+      if (!manual && !state.autoCheck) return;
       const latestVersion = String(release?.tag_name || '').replace(/^v/i, '');
       const currentVersion = app.getVersion();
 
@@ -263,7 +269,7 @@ function createUpdater({ getWindow }) {
         });
 
         if (response === 0) {
-          shell.openExternal(url);
+          await shell.openExternal(url);
         } else if (!manual && response === 2) {
           state = { ...state, skippedVersion: latestVersion };
           saveState(state);
@@ -277,7 +283,7 @@ function createUpdater({ getWindow }) {
         });
       }
     } catch {
-      if (!manual) return;
+      if (!manualCheck) return;
       const { response } = await showDialog({
         type: 'error',
         title: 'Не удалось проверить обновления',
@@ -289,6 +295,7 @@ function createUpdater({ getWindow }) {
       });
       if (response === 0) shell.openExternal(RELEASES_PAGE);
     } finally {
+      manualCheck = false;
       checking = false;
     }
   }
@@ -306,20 +313,26 @@ function createUpdater({ getWindow }) {
       }
       return;
     }
-    if (checking) return;
+    if (checking) {
+      // При ручном запросе показать результат уже запущенной фоновой проверки.
+      if (manual) manualCheck = true;
+      return;
+    }
+    if (!manual && !state.autoCheck) return;
     checking = true;
+    manualCheck = manual;
 
     if (canUseNativeUpdater()) {
-      manualCheck = manual;
-      const updater = initNativeUpdater();
       try {
-        await updater.checkForUpdates();
+        const updater = initNativeUpdater();
+        if (await updater.checkForUpdates()) return;
       } catch {
-        // обработано в событии 'error'
+        // Если событие error уже обработано, повторный диалог не нужен.
+        if (!checking) return;
       }
-    } else {
-      await checkViaGitHub({ manual });
+      // Нативный механизм недоступен или не запустился.
     }
+    await checkViaGitHub();
   }
 
   function stopAutoCheck() {

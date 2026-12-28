@@ -4,7 +4,7 @@ on:
     tags: ['v*']
   workflow_dispatch:
 permissions:
-  contents: write
+  contents: read
 jobs:
   build:
     strategy:
@@ -19,14 +19,36 @@ jobs:
       - run: npm install
       - run: npm run dist
         env: { CSC_IDENTITY_AUTO_DISCOVERY: 'false' }
-      - uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@v4
         if: startsWith(github.ref, 'refs/tags/')
         with:
-          files: |
-            out/Geniban-Setup-Windows.exe
-            out/Geniban-Setup-Windows.exe.blockmap
-            out/latest.yml
-            out/Geniban-Mac.dmg
-            out/Geniban-Linux.AppImage
-            out/latest-linux.yml
-            out/Geniban-Linux.deb
+          name: installers-${{ matrix.os }}
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            out/Geniban-*
+            out/latest*.yml
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: installers-*
+          merge-multiple: true
+      - name: Опубликовать полный комплект обновлений
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          files=(Geniban-Setup-Windows.exe Geniban-Setup-Windows.exe.blockmap latest.yml
+                 Geniban-Mac.dmg Geniban-Linux.AppImage latest-linux.yml Geniban-Linux.deb)
+          for file in "${files[@]}"; do
+            test -s "$file" || { echo "Нет файла $file"; exit 1; }
+          done
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "$GITHUB_REF_NAME" --notes "" "${files[@]}"
+          gh release edit "$GITHUB_REF_NAME" --draft=false
