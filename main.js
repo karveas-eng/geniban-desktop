@@ -1,15 +1,77 @@
 // Geniban — настольное приложение: окно с доской https://geniban.com/app
-const { app, BrowserWindow, shell, Menu, session } = require('electron');
+const { app, BrowserWindow, shell, Menu, session, net } = require('electron');
+const crypto = require('crypto');
 const path = require('path');
 
 const HOME = 'https://geniban.com';
 const START = HOME + '/app';
 const isOurs = (u) => { try { const h = new URL(u).hostname; return h === 'geniban.com' || h.endsWith('.geniban.com'); } catch { return false; } };
-const isExternalAuth = (u) => { try { return new URL(u).pathname.startsWith('/api/auth/google'); } catch { return false; } };
+const isGoogleAuthStart = (u) => { try { return isOurs(u) && new URL(u).pathname === '/api/auth/google'; } catch { return false; } };
 
 let win;
+let authPollTimer = null;
+
+function stopDesktopAuthPoll() {
+  if (authPollTimer) { clearInterval(authPollTimer); authPollTimer = null; }
+}
+
+function focusAppWindow() {
+  if (!win || win.isDestroyed()) return;
+  if (win.isMinimized()) win.restore();
+  win.show();
+  if (process.platform === 'darwin') {
+    app.focus({ steal: true });
+    win.focus();
+  } else {
+    win.setAlwaysOnTop(true);
+    win.focus();
+    setTimeout(() => { if (win && !win.isDestroyed()) win.setAlwaysOnTop(false); }, 250);
+  }
+}
+
+function startDesktopGoogleAuth(rawUrl) {
+  stopDesktopAuthPoll();
+  let target;
+  try { target = new URL(rawUrl, HOME); } catch { target = new URL('/api/auth/google', HOME); }
+  const ticket = crypto.randomBytes(32).toString('hex');
+  target.searchParams.set('desktop_ticket', ticket);
+  shell.openExternal(target.toString());
+
+  const origin = target.origin;
+  const pollUrl = `${origin}/api/auth/desktop-poll?ticket=${ticket}`;
+  const deadline = Date.now() + 5 * 60 * 1000;
+  let inFlight = false;
+
+  authPollTimer = setInterval(async () => {
+    if (!win || win.isDestroyed() || Date.now() > deadline) { stopDesktopAuthPoll(); return; }
+    if (inFlight) return;
+    inFlight = true;
+    try {
+      const res = await net.fetch(pollUrl, { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = await res.json().catch(() => null);
+      if (!data) return;
+      if (data.status === 'ready' && data.code) {
+        stopDesktopAuthPoll();
+        focusAppWindow();
+        win.loadURL(`${origin}/api/auth/desktop-exchange?code=${encodeURIComponent(data.code)}`);
+      } else if (data.status === 'error') {
+        stopDesktopAuthPoll();
+        focusAppWindow();
+        win.loadURL(`${origin}/auth?mode=login&err=${encodeURIComponent(data.error || 'google_failed')}`);
+      } else if (data.status === 'expired') {
+        stopDesktopAuthPoll();
+      }
+    } catch {
+      // временная сетевая ошибка — попробуем на следующем тике
+    } finally {
+      inFlight = false;
+    }
+  }, 1000);
+}
+
 if (!app.requestSingleInstanceLock()) { app.quit(); }
-app.on('second-instance', () => { if (win) { if (win.isMinimized()) win.restore(); win.focus(); } });
+app.on('second-instance', () => { focusAppWindow(); });
 
 function createWindow() {
   win = new BrowserWindow({
@@ -20,21 +82,28 @@ function createWindow() {
     webPreferences: { contextIsolation: true, sandbox: true, spellcheck: true },
   });
   win.loadURL(START);
+  win.on('closed', () => { stopDesktopAuthPoll(); win = null; });
 
-  // Чужие ссылки (оплата, статьи, GitHub и т.п.) и вход через Google — в браузере по умолчанию
+  // Чужие ссылки (оплата, статьи, GitHub и т.п.) — в браузере; вход через Google — с возвратом в приложение
   win.webContents.setWindowOpenHandler(({ url }) => {
-    if (isOurs(url) && !isExternalAuth(url)) return { action: 'allow' };
+    if (isGoogleAuthStart(url)) { startDesktopGoogleAuth(url); return { action: 'deny' }; }
+    if (isOurs(url)) return { action: 'allow' };
     shell.openExternal(url); return { action: 'deny' };
   });
   win.webContents.on('will-navigate', (e, url) => {
-    if ((!isOurs(url) && !url.startsWith('file:')) || isExternalAuth(url)) {
+    if (isGoogleAuthStart(url)) { e.preventDefault(); startDesktopGoogleAuth(url); return; }
+    if (!isOurs(url) && !url.startsWith('file:')) {
       e.preventDefault(); shell.openExternal(url);
     }
   });
   win.webContents.on('will-redirect', (e, url) => {
+    if (isGoogleAuthStart(url)) { e.preventDefault(); startDesktopGoogleAuth(url); return; }
     if (!isOurs(url) && !url.startsWith('file:')) {
       e.preventDefault(); shell.openExternal(url);
     }
+  });
+  win.webContents.on('did-navigate', (_e, url) => {
+    try { if (isOurs(url) && new URL(url).pathname.startsWith('/app')) stopDesktopAuthPoll(); } catch {}
   });
   // Нет интернета — понятная страница с кнопкой «Повторить»
   win.webContents.on('did-fail-load', (_e, code, _d, url, isMain) => {
