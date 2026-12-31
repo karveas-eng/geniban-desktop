@@ -1,19 +1,64 @@
-// Geniban — настольное приложение: окно с доской https://geniban.com/app
+// Geniban — настольное приложение: окно с доской https://geniban.com/app (и автопереключением на ru.geniban.com)
 const { app, BrowserWindow, shell, Menu, session } = require('electron');
 const crypto = require('crypto');
+const fs = require('fs');
 const http = require('http');
+const https = require('https');
 const path = require('path');
 const { createUpdater } = require('./updater');
 
-const HOME = 'https://geniban.com';
-const START = HOME + '/app';
+const US_HOME = 'https://geniban.com';
+const RU_HOME = 'https://ru.geniban.com';
+const ORIGINS = [US_HOME, RU_HOME];
 const isOurs = (u) => { try { const h = new URL(u).hostname; return h === 'geniban.com' || h.endsWith('.geniban.com'); } catch { return false; } };
 const isGoogleAuthStart = (u) => { try { return isOurs(u) && new URL(u).pathname === '/api/auth/google'; } catch { return false; } };
 
+let activeHome = US_HOME;
+let serverPref = 'auto'; // 'auto' | US_HOME | RU_HOME
 let win;
 const updater = createUpdater({ getWindow: () => win });
 let authServer = null;
 let authTimer = null;
+
+function prefFile() { return path.join(app.getPath('userData'), 'server-pref.json'); }
+function loadServerPref() {
+  try {
+    const p = JSON.parse(fs.readFileSync(prefFile(), 'utf8')).server;
+    if (p === 'auto' || ORIGINS.includes(p)) serverPref = p;
+  } catch {}
+}
+function saveServerPref(p) {
+  serverPref = p;
+  try { fs.writeFileSync(prefFile(), JSON.stringify({ server: p })); } catch {}
+}
+
+function probeOrigin(origin, timeoutMs = 3500) {
+  return new Promise((resolve, reject) => {
+    const req = https.get(origin + '/robots.txt', {
+      headers: { 'User-Agent': 'Mozilla/5.0 (GenibanDesktop)' },
+      timeout: timeoutMs,
+    }, (res) => {
+      res.resume();
+      if (res.statusCode && res.statusCode < 500) resolve(origin);
+      else reject(new Error('HTTP ' + res.statusCode));
+    });
+    req.on('timeout', () => { req.destroy(new Error('timeout')); });
+    req.on('error', reject);
+  });
+}
+
+async function pickOrigin() {
+  if (ORIGINS.includes(serverPref)) {
+    activeHome = serverPref;
+    return activeHome;
+  }
+  try {
+    activeHome = await Promise.any(ORIGINS.map(o => probeOrigin(o, 3500)));
+  } catch {
+    activeHome = RU_HOME;
+  }
+  return activeHome;
+}
 
 // Вход через Google по RFC 8252: приложение слушает 127.0.0.1, и сайт возвращает браузер сюда
 // с одноразовым кодом. Код попадает только на этот компьютер — чужая ссылка на вход бесполезна.
@@ -39,8 +84,8 @@ function focusAppWindow() {
 function startDesktopGoogleAuth(rawUrl) {
   stopDesktopAuth();
   let target;
-  try { target = new URL(rawUrl, HOME); } catch { target = new URL('/api/auth/google', HOME); }
-  if (!isOurs(target.toString())) target = new URL('/api/auth/google', HOME);
+  try { target = new URL(rawUrl, activeHome); } catch { target = new URL('/api/auth/google', activeHome); }
+  if (!isOurs(target.toString())) target = new URL('/api/auth/google', activeHome);
   target.searchParams.delete('desktop_ticket');
   const origin = target.origin;
   const nonce = crypto.randomBytes(32).toString('hex');
@@ -78,6 +123,7 @@ if (!app.requestSingleInstanceLock()) { app.quit(); }
 app.on('second-instance', () => { focusAppWindow(); });
 
 function createWindow() {
+  let failoverTried = false;
   win = new BrowserWindow({
     width: 1400, height: 900, minWidth: 380, minHeight: 500,
     title: 'Geniban', backgroundColor: '#F7F5F1',
@@ -85,7 +131,9 @@ function createWindow() {
     autoHideMenuBar: true,
     webPreferences: { contextIsolation: true, sandbox: true, spellcheck: true },
   });
-  win.loadURL(START);
+  pickOrigin().then((origin) => {
+    if (win && !win.isDestroyed()) win.loadURL(origin + '/app');
+  });
   win.on('closed', () => { stopDesktopAuth(); win = null; });
 
   // Чужие ссылки (оплата, статьи, GitHub и т.п.) — в браузере; вход через Google — с возвратом в приложение
@@ -107,11 +155,30 @@ function createWindow() {
     }
   });
   win.webContents.on('did-navigate', (_e, url) => {
-    try { if (isOurs(url) && new URL(url).pathname.startsWith('/app')) stopDesktopAuth(); } catch {}
+    try {
+      if (isOurs(url)) {
+        const u = new URL(url);
+        activeHome = u.origin;
+        failoverTried = false;
+        if (u.pathname.startsWith('/app')) stopDesktopAuth();
+      }
+    } catch {}
   });
-  // Нет интернета — понятная страница с кнопкой «Повторить»
+  // Если основной сервер недоступен в режиме «Авто» — автоматически переключаемся на запасной (ru.geniban.com / geniban.com)
   win.webContents.on('did-fail-load', (_e, code, _d, url, isMain) => {
-    if (isMain && code !== -3) win.loadFile(path.join(__dirname, 'offline.html'), { query: { u: url || START } });
+    if (!isMain || code === -3) return;
+    if (serverPref === 'auto' && !failoverTried && url && isOurs(url)) {
+      try {
+        const u = new URL(url);
+        const alt = u.origin === RU_HOME ? US_HOME : RU_HOME;
+        failoverTried = true;
+        activeHome = alt;
+        win.loadURL(alt + u.pathname + u.search + u.hash);
+        return;
+      } catch {}
+    }
+    failoverTried = false;
+    win.loadFile(path.join(__dirname, 'offline.html'), { query: { u: url || (activeHome + '/app') } });
   });
 }
 
@@ -146,7 +213,12 @@ function buildMenu() {
     { label: 'Файл', submenu: [process.platform === 'darwin' ? { role: 'close', label: 'Закрыть окно' } : { role: 'quit', label: 'Выход' }] },
     { role: 'editMenu', label: 'Правка' },
     { label: 'Вид', submenu: [
-      { label: 'Доска', accelerator: 'CmdOrCtrl+Shift+H', click: () => win && win.loadURL(START) },
+      { label: 'Доска', accelerator: 'CmdOrCtrl+Shift+H', click: () => win && win.loadURL(activeHome + '/app') },
+      { label: 'Сервер', submenu: [
+        { label: 'Авто (быстрый доступный)', type: 'radio', checked: serverPref === 'auto', click: () => { saveServerPref('auto'); pickOrigin().then(o => win && win.loadURL(o + '/app')); } },
+        { label: 'ru.geniban.com (Россия, без VPN)', type: 'radio', checked: serverPref === RU_HOME, click: () => { saveServerPref(RU_HOME); activeHome = RU_HOME; if (win) win.loadURL(RU_HOME + '/app'); } },
+        { label: 'geniban.com (США)', type: 'radio', checked: serverPref === US_HOME, click: () => { saveServerPref(US_HOME); activeHome = US_HOME; if (win) win.loadURL(US_HOME + '/app'); } },
+      ] },
       { role: 'reload', label: 'Обновить' }, { role: 'forceReload', label: 'Обновить полностью' },
       { type: 'separator' }, { role: 'resetZoom', label: 'Обычный масштаб' }, { role: 'zoomIn', label: 'Крупнее' }, { role: 'zoomOut', label: 'Мельче' },
       { type: 'separator' }, { role: 'togglefullscreen', label: 'Во весь экран' } ] },
@@ -155,7 +227,7 @@ function buildMenu() {
       checkUpdateItem,
       autoCheckItem,
       { type: 'separator' },
-      { label: 'Сайт geniban.com', click: () => shell.openExternal(HOME + '/?home') },
+      { label: 'Сайт geniban.com', click: () => shell.openExternal(activeHome + '/?home') },
       { label: `Версия ${app.getVersion()}`, enabled: false },
     ] },
   ];
@@ -163,7 +235,8 @@ function buildMenu() {
 }
 
 app.whenReady().then(() => {
-  // Микрофон (голосовой ввод) и уведомления — только для geniban.com
+  loadServerPref();
+  // Микрофон (голосовой ввод) и уведомления — только для geniban.com и *.geniban.com
   session.defaultSession.setPermissionRequestHandler((wc, perm, cb, details) => {
     const ok = ['media', 'notifications', 'clipboard-sanitized-write', 'fullscreen'].includes(perm);
     cb(ok && isOurs(details.requestingUrl || wc.getURL()));

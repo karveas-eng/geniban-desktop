@@ -1,7 +1,7 @@
 {
   "name": "geniban-desktop",
   "productName": "Geniban",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "description": "Geniban — канбан-доска с ИИ-помощниками",
   "main": "main.js",
   "author": "Geniban",
